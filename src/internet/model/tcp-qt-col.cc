@@ -1,3 +1,4 @@
+/* -*- Mode:C++; c-file-style:"gnu"; indent-tabs-mode:nil; -*- */
 /*
  * Copyright (c) 2024 Dumisa Ngwenya <dumisa@crocs.co.za; ngwenyad@sentech.co.za>
  *
@@ -7,8 +8,10 @@
  * Dumisa W. Ngwenya – University of Pretoria,
  * Department of Electrical, Electronic and Computer Engineering.
  *
- * Paper reference: Ngwenya et al., "TCP Congestion Control Algorithm Using
- * Queueing Theory-Based Optimality Equation", Electronics 2025, 14, 263.
+ * Paper reference:
+ *   Ngwenya et al., "TCP Congestion Control Algorithm Using Queueing
+ *   Theory-Based Optimality Equation", Electronics 2025, 14, 263.
+ *   Section 4.3.1 – Basic Implementation (Algorithm 1, Figure 4).
  */
 
 #include "tcp-qt-col.h"
@@ -26,9 +29,13 @@ namespace ns3
 NS_LOG_COMPONENT_DEFINE("TcpQtCol");
 NS_OBJECT_ENSURE_REGISTERED(TcpQtCol);
 
-// ======================================================================== //
+// Minimum cwnd in packets.
+// Paper Algorithm 1: m_minCwndAllowed = 4.
+static constexpr uint32_t MIN_CWND_PKTS = 4;
+
+// ========================================================================= //
 //  Type registration
-// ======================================================================== //
+// ========================================================================= //
 
 TypeId
 TcpQtCol::GetTypeId()
@@ -38,27 +45,29 @@ TcpQtCol::GetTypeId()
             .SetParent<TcpNewReno>()
             .AddConstructor<TcpQtCol>()
             .SetGroupName("Internet")
-            // Alpha controls how far above baseRTT the target sits.
-            // Paper Section 4.1: alpha≈1.2 gives stability; higher values
-            // increase allowed queuing but reduce oscillations during start-up.
+            // α: Rtarget = α × baseRTT.  Must be > 1.
+            // Paper Section 4.1: α=1.2 gives stability; α=1.5 is the higher
+            // comparison point used in Figures 9/10.
+            // PascalCase matches ns-3 convention and the simulation script:
+            //   Config::SetDefault("ns3::TcpQtCol::RttTargetAlpha", …)
             .AddAttribute("RttTargetAlpha",
-                          "Multiplier alpha for Rtarget = alpha * baseRTT  (must be > 1).",
+                          "Multiplier α for Rtarget = α × baseRTT  (must be > 1).",
                           DoubleValue(1.2),
                           MakeDoubleAccessor(&TcpQtCol::SetRttTargetAlpha),
                           MakeDoubleChecker<double>(1.0))
-            // Expose Lpred as a trace source so simulation scripts can log it
-            // alongside cwnd and RTT without modifying this file.
-            .AddTraceSource("PredictedBytesInFlight",
-                            "Predicted data-in-flight Lpred (bytes), computed each RTT "
-                            "by the optimality equation (paper Eq. 10).",
-                            MakeTraceSourceAccessor(&TcpQtCol::m_predictedBytesInFlight),
-                            "ns3::TracedValueCallback::Uint32");
+            // Expose Lpred for offline trace analysis in Python notebooks.
+            .AddTraceSource(
+                "PredictedBytesInFlight",
+                "Predicted data-in-flight Lpred (bytes), computed each RTT "
+                "cycle by Algorithm 1 (paper Eq. 10).",
+                MakeTraceSourceAccessor(&TcpQtCol::m_predictedBytesInFlight),
+                "ns3::TracedValueCallback::Uint32");
     return tid;
 }
 
-// ======================================================================== //
-//  Constructors / destructor
-// ======================================================================== //
+// ========================================================================= //
+//  Constructors / Destructor
+// ========================================================================= //
 
 TcpQtCol::TcpQtCol()
     : TcpNewReno()
@@ -72,7 +81,7 @@ TcpQtCol::TcpQtCol(const TcpQtCol& sock)
       m_rttTarget(sock.m_rttTarget),
       m_rttTargetAlpha(sock.m_rttTargetAlpha),
       m_cntRtt(sock.m_cntRtt),
-      m_begSndNxt(0) // reset right edge for the new (forked) socket
+      m_begSndNxt(0) // reset for the new (forked) socket
 {
     NS_LOG_FUNCTION(this);
 }
@@ -82,9 +91,9 @@ TcpQtCol::~TcpQtCol()
     NS_LOG_FUNCTION(this);
 }
 
-// ======================================================================== //
+// ========================================================================= //
 //  Attribute setter
-// ======================================================================== //
+// ========================================================================= //
 
 void
 TcpQtCol::SetRttTargetAlpha(double alpha)
@@ -92,9 +101,9 @@ TcpQtCol::SetRttTargetAlpha(double alpha)
     m_rttTargetAlpha = alpha;
 }
 
-// ======================================================================== //
-//  PktsAcked – RTT tracking (called every ACK with a valid RTT sample)
-// ======================================================================== //
+// ========================================================================= //
+//  PktsAcked – per-ACK baseRTT tracking
+// ========================================================================= //
 
 void
 TcpQtCol::PktsAcked(Ptr<TcpSocketState> tcb,
@@ -103,179 +112,189 @@ TcpQtCol::PktsAcked(Ptr<TcpSocketState> tcb,
 {
     NS_LOG_FUNCTION(this << tcb << segmentsAcked << rtt);
 
-    // Delayed ACKs can produce rtt == 0; skip those samples.
+    // Delayed ACKs can produce rtt == 0; ignore those samples.
     if (rtt.IsZero())
     {
         return;
     }
 
-    // Update baseRTT: running minimum over the entire connection lifetime.
-    // This is Rmin in the paper (basic variant uses baseRTT, not windowed minRTT).
-    m_baseRtt = std::min(m_baseRtt, rtt);
-
-    // Cache Rtarget = alpha * baseRTT so ComputeCwnd does not recompute it.
-    m_rttTarget = m_rttTargetAlpha * m_baseRtt;
+    // Update baseRTT: lifetime minimum of all RTT measurements.
+    // Paper Section 4.3.1: "uses baseRTT instead of minRTT to define Rmin."
+    // Unlike TcpQtColFair, this value is NEVER reset.  It is the correct
+    // choice for Scenario 1 (constant PropDelay) because the smallest
+    // ever-observed RTT is the best estimate of the true propagation delay.
+    m_baseRtt   = std::min(m_baseRtt, rtt);
+    m_rttTarget = m_rttTargetAlpha * m_baseRtt;   // Rtarget = α × baseRTT
 
     NS_LOG_DEBUG("baseRTT=" << m_baseRtt.GetSeconds()
-                 << " Rtarget=" << m_rttTarget.GetSeconds());
+                 << " s  Rtarget=" << m_rttTarget.GetSeconds() << " s");
 
-    ++m_cntRtt; // count valid samples in this RTT window
+    // Count valid RTT samples in this window.
+    // IncreaseWindow() requires m_cntRtt > 2 before running ComputeCwnd()
+    // to avoid acting on a delayed-ACK artefact (Vegas-style guard).
+    ++m_cntRtt;
 }
 
-// ======================================================================== //
+// ========================================================================= //
 //  IncreaseWindow – cwnd update gate (once per RTT)
-// ======================================================================== //
+// ========================================================================= //
 
 void
 TcpQtCol::IncreaseWindow(Ptr<TcpSocketState> tcb, uint32_t segmentsAcked)
 {
     NS_LOG_FUNCTION(this << tcb << segmentsAcked);
 
-    // ---- Slow-start phase ----
-    // While cwnd < ssThresh AND RTT is still well below the target,
-    // let TcpNewReno grow the window aggressively.  Once RTT approaches
-    // Rtarget, we stop slow-start to prevent overshoot.
-    if (tcb->m_cWnd < tcb->m_ssThresh)
+    // ------------------------------------------------------------------ //
+    //  Path A – Congestion avoidance  (RTT-cycle gate, Vegas pattern)
+    //
+    //  Wait until the last ACK advances past the right edge recorded at
+    //  the start of this RTT window.  This ensures ComputeCwnd() runs
+    //  exactly once per RTT, not on every ACK.
+    // ------------------------------------------------------------------ //
+    if (tcb->m_lastAckedSeq >= m_begSndNxt)
     {
-        if (tcb->m_lastRtt.Get() < m_rttTarget)
+        NS_LOG_LOGIC("RTT cycle complete – running QtCol cwnd update.");
+
+        // Require > 2 RTT samples to rule out delayed-ACK artefacts.
+        // With fewer samples at least one measurement may reflect a delayed
+        // ACK (which inflates RTT) rather than the true propagation delay.
+        if (m_cntRtt <= 2)
         {
-            TcpNewReno::SlowStart(tcb, segmentsAcked);
-            // Update the right-edge marker so the first post-slow-start
-            // QtCol window update starts from the correct position.
+            NS_LOG_LOGIC("Insufficient RTT samples (" << m_cntRtt
+                         << "), skipping update.");
+            // Advance the right edge so the gate works correctly next RTT.
             m_begSndNxt = tcb->m_nextTxSequence;
+            m_cntRtt    = 0;
+            return;
         }
-        // If RTT has already reached Rtarget during slow-start, fall through
-        // to the congestion-avoidance logic below (cwnd update via Eq. 12).
-        return;
-    }
 
-    // ---- Congestion-avoidance phase ----
-    // Mirror Vegas: update cwnd exactly once per RTT, gated by whether the
-    // last ACK has advanced past the right edge recorded at the start of
-    // this RTT window.
-    if (tcb->m_lastAckedSeq < m_begSndNxt)
-    {
-        // Still within the same RTT window – nothing to do yet.
-        return;
-    }
-
-    NS_LOG_LOGIC("RTT cycle complete, running QtCol cwnd update.");
-
-    // Require at least 3 RTT samples so we are unlikely to act on a
-    // delayed-ACK artefact (same guard as TCP Vegas).
-    if (m_cntRtt <= 2)
-    {
-        NS_LOG_LOGIC("Insufficient RTT samples (" << m_cntRtt << "), skipping update.");
-        // Advance the right edge so we try again next RTT.
+        // Advance the right edge for the next RTT cycle.
         m_begSndNxt = tcb->m_nextTxSequence;
+
+        double Rmin = m_baseRtt.GetSeconds();
+        double R    = tcb->m_lastRtt.Get().GetSeconds();
+
+        // Early congestion signal: if RTT has risen more than 1% above
+        // baseRTT, queueing is starting to build.  Pull ssThresh down to
+        // 90% of current cwnd so that any future loss-recovery does not
+        // re-fill the buffer aggressively.
+        if (R > 1.01 * Rmin)
+        {
+            tcb->m_ssThresh = std::max(
+                std::min(tcb->m_ssThresh.Get(), 9 * tcb->m_cWnd.Get() / 10),
+                2 * tcb->m_segmentSize);
+        }
+
+        // Run Algorithm 1 (Equations 10 and 12).
+        tcb->m_cWnd = ComputeCwnd(tcb);
         m_cntRtt    = 0;
         return;
     }
 
-    // ---- ssThresh update ----
-    // If RTT has risen more than 1 % above baseRTT, queueing is building.
-    // Pull ssThresh down to 90 % of current cwnd so that any future loss
-    // recovery does not overshoot.  This is the paper's guard against
-    // excessive buffering.
-    double Rmin = m_baseRtt.GetSeconds();
-    double R    = tcb->m_lastRtt.Get().GetSeconds();
-
-    if (R > 1.01 * Rmin)
+    // ------------------------------------------------------------------ //
+    //  Path B – Slow start
+    //
+    //  Use TcpNewReno exponential growth while cwnd < ssThresh AND the
+    //  measured RTT is still below Rtarget.  Stop as soon as RTT reaches
+    //  Rtarget to avoid overshooting into the queueing region.
+    // ------------------------------------------------------------------ //
+    if (tcb->m_cWnd < tcb->m_ssThresh && tcb->m_lastRtt.Get() < m_rttTarget)
     {
-        tcb->m_ssThresh = std::max(
-            std::min(tcb->m_ssThresh.Get(), 9 * tcb->m_cWnd.Get() / 10),
-            2 * tcb->m_segmentSize);
+        NS_LOG_LOGIC("Slow start: cwnd=" << tcb->GetCwndInSegments()
+                     << " pkts  ssThresh="
+                     << tcb->m_ssThresh / tcb->m_segmentSize << " pkts");
+        TcpNewReno::SlowStart(tcb, segmentsAcked);
+        // Update the right edge so the first post-slow-start cwnd update
+        // starts from the correct RTT boundary.
+        m_begSndNxt = tcb->m_nextTxSequence;
     }
-
-    // ---- cwnd update via optimality equations ----
-    tcb->m_cWnd = ComputeCwnd(tcb);
-
-    // Advance right edge and reset sample counter for the next RTT.
-    m_begSndNxt = tcb->m_nextTxSequence;
-    m_cntRtt    = 0;
 }
 
-// ======================================================================== //
-//  ComputeCwnd – core optimality equations (paper Section 4.2)
-// ======================================================================== //
+// ========================================================================= //
+//  ComputeCwnd – Algorithm 1 (paper Section 4.3.1)
+// ========================================================================= //
 
 uint32_t
 TcpQtCol::ComputeCwnd(Ptr<TcpSocketState> tcb)
 {
     const uint32_t MSS = tcb->m_segmentSize;
 
-    // ---- Read current state (all quantities in packets) ----
-    double   Rmin = m_baseRtt.GetSeconds();         // Rmin (baseRTT)
-    double   Rt   = m_rttTargetAlpha * Rmin;        // Rtarget = alpha * Rmin
+    // ── Read current network state (Block A in paper Figure 3) ────────── //
+    double   Rmin = m_baseRtt.GetSeconds();            // baseRTT = Rmin
+    double   Rt   = m_rttTargetAlpha * Rmin;           // Rtarget = α × Rmin
     double   R    = tcb->m_lastRtt.Get().GetSeconds(); // latest measured RTT
-    uint32_t L    = tcb->m_bytesInFlight / MSS;     // data-in-flight (packets)
-    uint32_t W    = tcb->GetCwndInSegments();        // cwnd (packets)
+    uint32_t L    = tcb->m_bytesInFlight / MSS;        // in-flight (packets)
+    uint32_t W    = tcb->GetCwndInSegments();           // cwnd (packets)
 
-    // Guard: if baseRTT has not been measured yet, do not update.
+    // Guard: if baseRTT or lastRTT is invalid, do not update.
     if (Rmin <= 0.0 || R <= 0.0)
     {
         return tcb->m_cWnd;
     }
 
-    // ---- Equation 10: predict desired data-in-flight ----
+    // ── Equation 10: Lpred ──────────────────────────────────────────────
     //
-    //   Lpred = L + W - ceil(W * R / Rtarget)
+    //   Lpred = max(L + W − ⌈W×R/Rtarget⌉, MIN_CWND_PKTS)
     //
     // Intuition:
-    //   R < Rtarget  →  Lpred > L  →  cwnd increases (more data allowed)
-    //   R > Rtarget  →  Lpred < L  →  cwnd decreases (drain the queue)
-    //   R = Rtarget  →  Lpred = L  →  cwnd unchanged (steady state)
+    //   R < Rtarget  →  decrease term < W  →  Lpred > L  →  cwnd grows
+    //   R > Rtarget  →  decrease term > W  →  Lpred < L  →  cwnd shrinks
+    //   R = Rtarget  →  decrease term = W  →  Lpred = L  →  cwnd stable
     //
-    // Floor at m_minCwndAllowed (4 segments) to keep the connection alive.
-    const uint32_t MIN_CWND_PKTS = 4;
-
-    uint32_t Lpred;
+    // The ceiling (⌈⌉) ensures integer arithmetic does not undercount the
+    // required reduction, keeping RTT conservatively below Rtarget.
     uint32_t decrease = static_cast<uint32_t>(std::ceil(static_cast<double>(W) * R / Rt));
-    if (L + W > decrease)
-        Lpred = L + W - decrease;
-    else
-        Lpred = MIN_CWND_PKTS;
+    uint32_t Lpred    = (L + W > decrease) ? (L + W - decrease) : MIN_CWND_PKTS;
 
+    // Floor at MIN_CWND_PKTS to keep the connection alive.
     Lpred = std::max(Lpred, MIN_CWND_PKTS);
 
-    // Persistent excitation: ensure Lpred != L so cwnd never freezes.
+    // Persistent excitation: Algorithm 1 requires Lpred ≠ L so that cwnd
+    // always changes by at least 1 segment, preventing the control loop
+    // from stalling at a fixed point.
     if (Lpred == L)
     {
         Lpred = L + 1;
     }
 
-    // Update the trace source (convert packets → bytes).
+    // Update trace source (convert packets → bytes for the TracedValue).
     m_predictedBytesInFlight = Lpred * MSS;
 
-    // ---- Equation 12: compute new cwnd ----
+    // ── Equation 12: Wnew ───────────────────────────────────────────────
     //
-    //   Wnew = W + ceil(Rmin / R * (Lpred - L))
+    //   Wnew = max(W + ⌈Rmin × (Lpred − L) / R⌉, MIN_CWND_PKTS)
     //
-    // The Rmin/R factor acts as a damper: as R grows above Rmin the
-    // increase per step shrinks, preventing overshoot.
-    int32_t delta = static_cast<int32_t>(Lpred) - static_cast<int32_t>(L);
-    uint32_t Wnew = static_cast<uint32_t>(
+    // The Rmin/R factor is a damper: as R grows above Rmin the step size
+    // per cycle shrinks, preventing cwnd from overshooting the optimal
+    // operating point.  When R ≈ Rmin (no queueing) the full delta
+    // Lpred − L is applied.
+    int32_t  delta = static_cast<int32_t>(Lpred) - static_cast<int32_t>(L);
+    uint32_t Wnew  = static_cast<uint32_t>(
         std::max(static_cast<int32_t>(W) +
                      static_cast<int32_t>(std::ceil(Rmin * delta / R)),
                  static_cast<int32_t>(MIN_CWND_PKTS)));
 
-    // Persistent excitation: ensure cwnd always changes by at least 1 segment.
+    // Persistent excitation: cwnd must change by at least 1 segment.
     if (Wnew == W)
     {
         Wnew = W + 1;
     }
 
-    NS_LOG_DEBUG("t=" << Simulator::Now().GetSeconds()
-                 << " Rmin=" << Rmin << " R=" << R << " Rt=" << Rt
-                 << " L=" << L << " W=" << W
-                 << " Lpred=" << Lpred << " Wnew=" << Wnew);
+    NS_LOG_DEBUG("t="      << Simulator::Now().GetSeconds()
+                 << " Rmin=" << Rmin  << " s"
+                 << " R="    << R     << " s"
+                 << " Rt="   << Rt    << " s"
+                 << " L="    << L     << " pkts"
+                 << " W="    << W     << " pkts"
+                 << " Lpred=" << Lpred << " pkts"
+                 << " Wnew="  << Wnew  << " pkts");
 
     return Wnew * MSS;
 }
 
-// ======================================================================== //
+// ========================================================================= //
 //  Standard TcpCongestionOps overrides
-// ======================================================================== //
+// ========================================================================= //
 
 std::string
 TcpQtCol::GetName() const
