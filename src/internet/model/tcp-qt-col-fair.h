@@ -1,7 +1,8 @@
 #ifndef TCP_QTCOLFAIR_H
 #define TCP_QTCOLFAIR_H
 
-#include "tcp-socket-base.h"             // needed for GetTxBuffer() in .cc
+#include "tcp-socket-base.h" // needed for GetTxBuffer() in .cc
+
 #include "ns3/sequence-number.h"
 #include "ns3/tcp-congestion-ops.h"
 #include "ns3/traced-value.h"
@@ -17,7 +18,7 @@ class TcpSocketState;
  * \ingroup tcp
  * \brief TcpQtColFair – practical (multi-scenario) implementation.
  *
- 
+
  * Usage in simulation script:
  * \code
  *   Config::SetDefault("ns3::TcpL4Protocol::SocketType",
@@ -37,12 +38,9 @@ class TcpQtColFair : public TcpNewReno
 
     std::string GetName() const override;
 
-    void PktsAcked(Ptr<TcpSocketState> tcb,
-                   uint32_t            segmentsAcked,
-                   const Time&         rtt) override;
+    void PktsAcked(Ptr<TcpSocketState> tcb, uint32_t segmentsAcked, const Time& rtt) override;
 
-    void IncreaseWindow(Ptr<TcpSocketState> tcb,
-                        uint32_t            segmentsAcked) override;
+    void IncreaseWindow(Ptr<TcpSocketState> tcb, uint32_t segmentsAcked) override;
 
     Ptr<TcpCongestionOps> Fork() override;
 
@@ -51,7 +49,7 @@ class TcpQtColFair : public TcpNewReno
 
     // Diagnostic only: compute sensitivity metrics between consecutive cwnd updates
     void MinRttChangeDetection(Ptr<TcpSocketState> tcb);
-    
+
     TracedValue<uint32_t> m_predictedBytesInFlight{0};
 
   private:
@@ -68,13 +66,13 @@ class TcpQtColFair : public TcpNewReno
     Time m_rttProp{Time::Max()};
 
     // True when Simulator::Now() > m_rttPropStamp + m_rttPropFilterLen.
-    // Triggers a new probing phase in IncreaseWindow(). 
+    // Triggers a new probing phase in IncreaseWindow().
     bool m_rttPropExpired{false};
 
     // RttWindowLength: minRTT filter window length (default 10 s)
     Time m_rttPropFilterLen{Seconds(10)};
 
-    // Timestamp of the last minRTT filter reset 
+    // Timestamp of the last minRTT filter reset
     Time m_rttPropStamp;
 
     Time m_rttTarget;
@@ -101,15 +99,22 @@ class TcpQtColFair : public TcpNewReno
     SequenceNumber32 m_begSndNxt;
 
     // State variables used only by MinRttChangeDetection() (diagnostic)
-    double m_prev_rtt{0.0};          
-    double m_prev_pktsInFlight{0.0}; 
-    double m_prev_cwndInPkts{0.0};   
-    double m_prev_time{0.0};        
+    double m_prev_rtt{0.0};
+    double m_prev_pktsInFlight{0.0};
+    double m_prev_cwndInPkts{0.0};
+    double m_prev_time{0.0};
 
     // unused
     uint32_t m_rttOvershootCnt{0};
     Time m_cwndChangeStamp{0};
     bool m_minRttChanged{false};
+
+    // CHANGE 2:
+    // Time m_srtt{Time::Max()};
+
+    // CHANGE 3:
+    uint32_t m_aboveTargetCnt{0}; // consecutive RTT cycles with R > Rtarget
+    uint32_t m_belowTargetCnt{0}; // consecutive RTT cycles with R < Rtarget
 };
 
 } // namespace ns3
