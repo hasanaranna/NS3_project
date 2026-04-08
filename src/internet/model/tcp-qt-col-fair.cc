@@ -118,7 +118,7 @@ TcpQtColFair::UpdateRttProp(Ptr<TcpSocketState> tcb)
     {
         m_rttProp = tcb->m_lastRtt.Get();
         m_rttTarget = m_rttTargetAlpha * m_rttProp;
-        // NOTE: m_rttPropStamp is intentionally NOT reset here.
+        // m_rttPropStamp is intentionally NOT reset here.
         // The stamp is only reset when a full probing cycle begins
         // (inside IncreaseWindow), so the 10-s filter clock continues
         // ticking even when UpdateRttProp refreshes the value early.
