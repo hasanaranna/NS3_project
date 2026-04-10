@@ -1,0 +1,2 @@
+# time(s) cwnd(B) inflight(B) RTT(s) insThroughput(Mbps) aveThroughput(Mbps) insGoodput(Mbps) aveGoodput(Mbps) txPkts retransPkts
+73.2114 14480 0 0 0 0 0 0 0 0

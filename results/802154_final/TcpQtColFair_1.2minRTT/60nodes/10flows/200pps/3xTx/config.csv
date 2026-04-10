@@ -1,0 +1,2 @@
+scenario,transport_prot,rttTargetAlpha,nNodes,nFlows,pktPerSec,areaMult,simDuration,seed
+802154,TcpQtColFair,1.2,60,10,200,3,100,1

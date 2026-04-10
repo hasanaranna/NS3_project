@@ -1,0 +1,2 @@
+scenario,transport_prot,rttTargetAlpha,nNodes,nFlows,pktPerSec,nodeSpeed,simDuration,seed
+80211,TcpBbr,1.2,40,20,200,10,100,1
