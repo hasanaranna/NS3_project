@@ -1,0 +1,285 @@
+================================================================================
+ VERIFICATION AND SWEEP GUIDE
+ For sim-802154-static.cc and sim-80211-mobile.cc
+================================================================================
+
+All commands are run from the ns-3 root directory (the one containing ./ns3).
+
+
+════════════════════════════════════════════════════════════════════════════════
+ PART 1 — VERIFY: IEEE 802.15.4 STATIC (sim-802154-static.cc)
+════════════════════════════════════════════════════════════════════════════════
+
+──────────────────────────────────────────────────────────────────────────────
+ STEP 1.1 — Build
+──────────────────────────────────────────────────────────────────────────────
+
+./ns3 build 2>&1 | tail -5
+
+ Expected: "Build finished successfully"
+ If you see errors about LrWpan, SixLowPan, or energy:
+   ./ns3 configure --enable-modules=lr-wpan,sixlowpan,internet,energy,flow-monitor,mobility,spectrum,applications,core,network
+   ./ns3 build
+
+──────────────────────────────────────────────────────────────────────────────
+ STEP 1.2 — Single verification run (TcpCubic at all defaults)
+──────────────────────────────────────────────────────────────────────────────
+
+./ns3 run "sim-802154-static \
+  --transport_prot=TcpCubic \
+  --nNodes=40 \
+  --nFlows=20 \
+  --pktPerSec=200 \
+  --areaMult=3 \
+  --simDuration=100 \
+  --seed=1 \
+  --sim_name=../results/802154" \
+  2>&1 | tee verify_802154_cubic.log
+
+ Expected stdout lines (in order):
+   [topo] 40 nodes placed in 90m × 90m area
+   [phy] 802.15.4 devices installed on 40 nodes
+   [6lo] 6LoWPAN installed (40 devices)
+   [net] IPv6 addresses assigned.  Prefix: 2001:db8::/64
+   [energy] Energy model installed on 40 nodes
+   [app] 20 TCP flows: nodes[0..19] → nodes[20..39]
+   [sim] Running for 140.0 s  (routing warm-up: 40 s + traffic: 100 s)
+   [sim] Completed.
+   [flowmon] Per-flow summary:   ← table of 20 flows
+   [flowmon] Aggregate:
+   [flowmon] Written: ../results/802154/TcpCubic/40nodes/20flows/200pps/3xTx/flowmon.xml
+   [energy] Written: ../results/802154/TcpCubic/40nodes/20flows/200pps/3xTx/energy.csv
+   [config] Written: ../results/802154/TcpCubic/40nodes/20flows/200pps/3xTx/config.csv
+
+──────────────────────────────────────────────────────────────────────────────
+ STEP 1.3 — Check 1: All output files exist
+──────────────────────────────────────────────────────────────────────────────
+
+DIR="../results/802154/TcpCubic/40nodes/20flows/200pps/3xTx"
+
+ls -lh "$DIR"
+
+ Expected files:
+   flowmon.xml      (XML, several hundred KB – the main metric source)
+   energy.csv       (41 lines: 1 header + 40 nodes)
+   config.csv       (2 lines: 1 header + 1 data row)
+   cwnd-flow0.data  through  cwnd-flow19.data  (20 cwnd trace files)
+
+ Quick count check:
+   ls "$DIR"/cwnd-flow*.data | wc -l   # should print 20
+
+──────────────────────────────────────────────────────────────────────────────
+ STEP 1.4 — Check 2: FlowMonitor shows non-zero rxPackets
+──────────────────────────────────────────────────────────────────────────────
+
+ From the stdout log, look at the [flowmon] Aggregate block:
+   Total TX pkts  : should be > 0  (application sent traffic)
+   Total RX pkts  : should be > 0  (traffic was delivered)
+   PDR            : 0.0 means total delivery failure – routing did not converge
+
+ Alternative: grep the XML directly
+   grep "rxPackets" "$DIR/flowmon.xml" | head -5
+
+ Expected: lines like   rxPackets="847"  (non-zero for at least some flows)
+
+ If PDR = 0.0:
+   The RIPng routing protocol did not converge in 40 seconds.
+   Fix: increase APP_START_S from 40 to 60 in sim-802154-static.cc.
+   Rebuild and re-run.
+
+──────────────────────────────────────────────────────────────────────────────
+ STEP 1.5 — Check 3: Energy values are finite and non-zero
+──────────────────────────────────────────────────────────────────────────────
+
+ cat "$DIR/energy.csv"
+
+ Expected: every row has consumedEnergyJ > 0 and < 100.
+ If consumedEnergyJ = 0 for all nodes: the LrWpanRadioEnergyModel was not
+ installed correctly. Check the build for lr-wpan-energy-helper.
+ If consumedEnergyJ = 100 for some nodes: those nodes exhausted their battery.
+ That means they transmitted/received extremely heavily – check nFlows vs nNodes.
+
+ Quick check for zeros:
+   awk -F, '$4 == "0.000000" {print NR, $0}' "$DIR/energy.csv"
+   (should print nothing)
+
+──────────────────────────────────────────────────────────────────────────────
+ STEP 1.6 — Check 4: TcpQtCol is actually being invoked
+──────────────────────────────────────────────────────────────────────────────
+
+ Run once with NS_LOG enabled (WARNING: very verbose, ~100 MB log):
+   NS_LOG="TcpQtCol=debug" ./ns3 run "sim-802154-static \
+     --transport_prot=TcpQtCol \
+     --nNodes=10 --nFlows=4 --simDuration=20 --seed=1 \
+     --sim_name=../results/verify" \
+     2>&1 | grep -E "TcpQtCol|baseRTT|Rtarget|Lpred|Wnew" | head -30
+
+ Expected: Lines like:
+   TcpQtCol:PktsAcked ...  baseRTT=0.048... Rtarget=0.057...
+   TcpQtCol:ComputeCwnd ... Lpred=4 Wnew=5
+
+ If nothing appears:
+   - The algorithm is not registered. Check tcp-qt-col.cc is in src/internet/model/
+     and tcp-qt-col.cc and tcp-qt-col.h are listed in src/internet/CMakeLists.txt.
+   - Run: ./ns3 run "sim-802154-static --PrintTypeIds" 2>&1 | grep TcpQt
+     Expected: ns3::TcpQtCol  and  ns3::TcpQtColFair
+
+──────────────────────────────────────────────────────────────────────────────
+ STEP 1.7 — Check 5: cwnd trace files have data
+──────────────────────────────────────────────────────────────────────────────
+
+ wc -l "$DIR"/cwnd-flow*.data
+ head -5 "$DIR/cwnd-flow0.data"
+
+ Expected:
+   - Each file has at least 10 lines (header + data rows)
+   - First data line: time ≈ 40.xxx (after routing warm-up)
+   - Column format:  time cwnd inflight rtt insThroughput aveThroughput ...
+
+ If files are empty or have only the header:
+   TCP connections never established. AODV routing did not converge.
+   Increase APP_START_S or reduce nNodes/nFlows to reduce routing load.
+
+──────────────────────────────────────────────────────────────────────────────
+ STEP 1.8 — Sanity numbers to expect for 802.15.4 defaults
+──────────────────────────────────────────────────────────────────────────────
+
+ Metric              Typical range at defaults (nNodes=40, nFlows=20, pps=200)
+ ─────────────────────────────────────────────────────────────────────────────
+ PDR                 0.30 – 0.70    (multi-hop mesh, congested channel)
+ Avg E2E delay       100 – 800 ms   (multi-hop × 49 ms/hop + queuing)
+ Net throughput      50 – 150 Kbps  (20 flows sharing 250 kbps channel)
+ Energy consumed     5 – 40 J       (100s of operation, radio duty cycle)
+
+ If throughput = 0 or PDR = 0: routing failure (see Step 1.4)
+ If delay > 5000 ms: severe congestion or routing loops (reduce nFlows)
+ If energy > 90 J: nodes near depletion (reduce simDuration or pktPerSec)
+
+
+════════════════════════════════════════════════════════════════════════════════
+ PART 2 — VERIFY: IEEE 802.11 MOBILE (sim-80211-mobile.cc)
+════════════════════════════════════════════════════════════════════════════════
+
+──────────────────────────────────────────────────────────────────────────────
+ STEP 2.1 — Build
+──────────────────────────────────────────────────────────────────────────────
+
+./ns3 build 2>&1 | tail -5
+
+ Expected: "Build finished successfully"
+ If you see errors about Wifi or AODV:
+   ./ns3 configure --enable-modules=wifi,internet,aodv,energy,flow-monitor,mobility,applications,core,network
+   ./ns3 build
+
+──────────────────────────────────────────────────────────────────────────────
+ STEP 2.2 — Single verification run (TcpCubic at all defaults)
+──────────────────────────────────────────────────────────────────────────────
+
+./ns3 run "sim-80211-mobile \
+  --transport_prot=TcpCubic \
+  --nNodes=40 \
+  --nFlows=20 \
+  --pktPerSec=200 \
+  --nodeSpeed=15 \
+  --simDuration=100 \
+  --seed=1 \
+  --sim_name=../results/80211" \
+  2>&1 | tee verify_80211_cubic.log
+
+ Expected stdout lines:
+   [sim] transport_prot = TcpCubic
+   [sim] nNodes=40  nFlows=20  pktPerSec=200  nodeSpeed=15m/s  seed=1
+   [topo] 40 nodes in 632m × 632m  speed=15 m/s
+   [phy] 802.11g ad-hoc installed on 40 nodes
+   [net] IPv4 addresses assigned.  Subnet: 10.0.0.0/8  Range: 10.0.0.1 – 10.0.0.40
+   [energy] WifiRadioEnergyModel installed on 40 nodes
+   [app] 20 TCP flows: nodes[0..19] → nodes[20..39]
+   [sim] Running for 105.0 s  (AODV warm-up: 5 s + traffic: 100 s)
+   [sim] Completed.
+   [flowmon] Per-flow summary:
+   [flowmon] Aggregate:
+   [flowmon] Written: ../results/80211/TcpCubic/40nodes/20flows/200pps/15ms/flowmon.xml
+   [energy] Written:  ../results/80211/TcpCubic/40nodes/20flows/200pps/15ms/energy.csv
+   [config] Written:  ../results/80211/TcpCubic/40nodes/20flows/200pps/15ms/config.csv
+
+──────────────────────────────────────────────────────────────────────────────
+ STEP 2.3 — Check 1: All output files exist
+──────────────────────────────────────────────────────────────────────────────
+
+DIR="../results/80211/TcpCubic/40nodes/20flows/200pps/15ms"
+ls -lh "$DIR"
+ls "$DIR"/cwnd-flow*.data | wc -l   # should print 20
+
+──────────────────────────────────────────────────────────────────────────────
+ !!!STEP 2.4 — Check 2: Nodes are actually moving
+──────────────────────────────────────────────────────────────────────────────
+
+ Add this temporary one-liner to verify mobility (run separately, not in sweep):
+
+NS_LOG="MobilityModel=info" ./ns3 run "sim-80211-mobile \
+  --nNodes=5 --nFlows=2 --simDuration=20 --nodeSpeed=15 --seed=1 \
+  --sim_name=../results/verify" \
+  2>&1 | grep "CourseChange" | head -20
+
+ Expected: Lines like:
+   MobilityModel:CourseChange(): ...  position=(x, y, 0) ...
+   position values at t=5s and t=15s should differ by ~150m (15 m/s × 10s)
+
+ If no CourseChange messages: RandomWaypointMobilityModel not installed.
+ Recheck Section 7 (mobility) in sim-80211-mobile.cc.
+
+──────────────────────────────────────────────────────────────────────────────
+ !!!STEP 2.5 — Check 3: FlowMonitor shows non-zero rxPackets
+──────────────────────────────────────────────────────────────────────────────
+
+ From verify_80211_cubic.log, find the [flowmon] Aggregate block.
+ PDR at speed=15 m/s with 20 flows should be 0.40 – 0.80.
+ PDR < 0.10 means AODV is failing (try --nodeSpeed=5 as a baseline).
+
+ grep "rxPackets" "$DIR/flowmon.xml" | head -5
+
+──────────────────────────────────────────────────────────────────────────────
+ STEP 2.6 — Check 4: TcpQtColFair is working in mobile scenario
+──────────────────────────────────────────────────────────────────────────────
+
+NS_LOG="TcpQtColFair=debug" ./ns3 run "sim-80211-mobile \
+  --transport_prot=TcpQtColFair \
+  --nNodes=10 --nFlows=4 --simDuration=30 --nodeSpeed=15 --seed=1 \
+  --sim_name=../results/verify" \
+  2>&1 | grep -E "minRTT|Rtarget|Lpred|Probe started|Probe ended" | head -30
+
+ Expected: You should see:
+   "Probe started" lines every ~10 simulation seconds (10s filter window)
+   "Probe ended" lines ~200ms after each probe start
+   "minRTT" values changing when routes change (mobility-induced RTT jumps)
+
+ If you only see one "Probe started" and never "Probe ended":
+   The network is draining too slowly. Try reducing pktPerSec.
+
+──────────────────────────────────────────────────────────────────────────────
+ STEP 2.7 — Check 5: Route breaks are visible in the RTT trace
+──────────────────────────────────────────────────────────────────────────────
+
+ After a successful run with TcpQtColFair:
+   DIR="../results/80211/TcpQtColFair_1.2minRTT/40nodes/20flows/200pps/15ms"
+   awk '{print $1, $4}' "$DIR/cwnd-flow0.data" | grep -v '#' | \
+     awk '$2 > 0.200 {print "SPIKE at t=" $1 "s  RTT=" $2 "s"}' | head -10
+
+ Expected: Several RTT spike events where RTT > 200 ms.
+ These are exactly the route break moments. TcpQtColFair should show
+ fewer spikes or shorter spikes than TcpCubic at the same seed.
+
+──────────────────────────────────────────────────────────────────────────────
+ STEP 2.8 — Sanity numbers to expect for 802.11 defaults
+──────────────────────────────────────────────────────────────────────────────
+
+ Metric              Typical range at defaults (nNodes=40, nFlows=20, speed=15)
+ ─────────────────────────────────────────────────────────────────────────────
+ PDR                 0.40 – 0.80    (mobility causes route breaks)
+ Avg E2E delay       10 – 200 ms    (1-hop WiFi fast, multi-hop + AODV slow)
+ Net throughput      5 – 18 Mbps    (20 flows sharing ~25 Mbps effective BW)
+ Energy consumed     80 – 100 J     (WiFi idle consumes ~0.82W, 100s ≈ 82J)
+
+ NOTE: WiFi energy near 100J is expected (idle dominates, not traffic).
+ The interesting comparison is the difference between algorithms, not the
+ absolute value.
